@@ -2,6 +2,7 @@ package toolscript
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
 	"math/rand/v2"
 	"sort"
@@ -1790,14 +1791,25 @@ func (r *rt) callGlobal(name string, args []any) (any, error) {
 }
 
 // console formats arguments like the Goja runner and hands the line to the host.
+// consoleTooLarge stands for a console argument past MaxStringBytes, and for
+// the rest of a line past it.
+const consoleTooLarge = "[value too large to log]"
+
 func (r *rt) console(level string, args []any) error {
-	parts := make([]string, len(args))
-	for i, a := range args {
+	parts := make([]string, 0, len(args))
+	size := 0
+	for _, a := range args {
 		s, err := r.consoleArg(a)
 		if err != nil {
 			return err
 		}
-		parts[i] = s
+		if size += len(s); size > r.x.maxString {
+			s = consoleTooLarge
+		}
+		parts = append(parts, s)
+		if size > r.x.maxString {
+			break
+		}
 	}
 	line := strings.Join(parts, " ")
 	if r.seq != nil {
@@ -1822,7 +1834,10 @@ func (r *rt) consoleArg(v any) (string, error) {
 	}
 	switch v.(type) {
 	case *object, *array, *regexpValue, *collection, *iterator, *intlObject:
-		exported, err := exportConsole(v, r.location())
+		exported, err := exportConsole(v, r.location(), r.x.maxString)
+		if errors.Is(err, errConsoleText) {
+			return consoleTooLarge, nil
+		}
 		if err == nil {
 			if clean, err := MarshalExport(exported); err == nil {
 				return string(clean), nil
