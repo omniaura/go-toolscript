@@ -664,9 +664,11 @@ func exportArgument(v any, loc *time.Location) (any, error) {
 }
 
 // exportConsole exports a console argument; a function inside fails so the
-// caller falls back to String(value), as Goja's console does.
-func exportConsole(v any, loc *time.Location) (any, error) {
-	x := exporter{clamp: true, funcsFail: true, loc: loc}
+// caller falls back to String(value), as Goja's console does. maxText bounds
+// the strings and keys written out: a script can hold one long string and log
+// an array that repeats it, which costs it nothing but the host all the copies.
+func exportConsole(v any, loc *time.Location, maxText int) (any, error) {
+	x := exporter{clamp: true, funcsFail: true, loc: loc, text: maxText, boundText: true}
 	return x.export(v, 0)
 }
 
@@ -674,9 +676,24 @@ type exporter struct {
 	loc       *time.Location // Dates export as time.Time in this zone
 	onStack   map[any]bool
 	nodes     int
+	text      int // bytes of text left, when boundText
+	boundText bool
 	clamp     bool // replace values at maxExportDepth with a marker
 	strict    bool // mirror json.Marshal failures
 	funcsFail bool
+}
+
+// errConsoleText reports a console argument past exportConsole's maxText.
+var errConsoleText = errors.New("console argument is too large")
+
+func (x *exporter) spendText(n int) error {
+	if !x.boundText {
+		return nil
+	}
+	if x.text -= n; x.text < 0 {
+		return errConsoleText
+	}
+	return nil
 }
 
 var errFuncExport = errors.New("json: unsupported type: func(goja.FunctionCall) goja.Value")
@@ -700,6 +717,9 @@ func (x *exporter) export(v any, depth int) (any, error) {
 		}
 		out := make(map[string]any, len(t.keys))
 		for i, k := range t.keys {
+			if err := x.spendText(len(k)); err != nil {
+				return nil, err
+			}
 			p := t.vals[i]
 			e, err := x.export(p, depth+1)
 			if err != nil {
@@ -727,6 +747,14 @@ func (x *exporter) export(v any, depth int) (any, error) {
 		return out, nil
 	case *hostObject:
 		if !t.dirty {
+			if x.boundText {
+				// The encoder writes a host result out once per reference.
+				if b, err := json.Marshal(t.export); err == nil {
+					if err := x.spendText(len(b)); err != nil {
+						return nil, err
+					}
+				}
+			}
 			return t.export, nil
 		}
 		return x.export(t.view, depth)
@@ -782,6 +810,10 @@ func (x *exporter) export(v any, depth int) (any, error) {
 			out = append(out, e)
 		}
 		return out, nil
+	case string:
+		if err := x.spendText(len(t)); err != nil {
+			return nil, err
+		}
 	case float64:
 		if x.strict && (math.IsNaN(t) || math.IsInf(t, 0)) {
 			return nil, fmt.Errorf("json: unsupported value: %s", strconv.FormatFloat(t, 'g', -1, 64))
